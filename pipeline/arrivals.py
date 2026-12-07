@@ -29,6 +29,7 @@ has to bridge, so this error is pessimistic compared with normal use.
 from __future__ import annotations
 
 import sqlite3
+from collections import defaultdict
 from dataclasses import dataclass
 
 import numpy as np
@@ -43,7 +44,10 @@ BACK_TOL_M = 30.0        # GPS jitter allowed backwards before a ping is discard
 MAX_SPEED_MS = 35.0      # 126 km/h; anything faster between pings is a bad fix
 MAX_GAP_S = 120.0        # longest gap we'll interpolate across
 LOO_NEAR_STOP_M = 15.0   # a ping this close to a stop counts as "at the stop"
-DEPART_PAST_M = 30.0     # "departed" = first time the bus is this far past the stop
+DEPART_PAST_M = 30.0     # "departed" = first time the bus is this far past where buses stand at the stop
+CAL_BEFORE_M = 50.0      # standing within this far before a stop counts toward calibrating it...
+CAL_AFTER_M = 150.0      # ...and this far after (also capped at half the distance to the next stop)
+CAL_MIN_TRIPS = 5        # buses that must have stood at a stop before its standing spot is trusted
 WINDOW_BEFORE_S = 1800   # pings more than 30 min before the trip's scheduled start are ignored
 WINDOW_AFTER_S = 5400    # ...or more than 90 min after its scheduled end (stale trip IDs reused later)
 RUN_GAP_S = 900          # silence longer than this splits a trip's pings into separate runs
@@ -263,6 +267,50 @@ def clean_vehicle_ts(rows: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
     return out, counts
 
 
+def standing_points(track: Track) -> tuple[np.ndarray, np.ndarray]:
+    """(distance along route, seconds) for each moment a bus stood still: consecutive points
+    at the same spot (a stopped bus reports the same position), weighted by time until it moved."""
+    if len(track.t) < 2:
+        return np.array([]), np.array([])
+    still = np.abs(np.diff(track.raw_d)) < 1.0
+    return track.raw_d[:-1][still], np.diff(track.t)[still]
+
+
+def stop_windows(sd: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per stop, the stretch of route whose standing counts toward that stop."""
+    gaps = np.diff(sd)
+    before = np.minimum(CAL_BEFORE_M, np.r_[np.inf, gaps] / 2)
+    after = np.minimum(CAL_AFTER_M, np.r_[gaps, np.inf] / 2)
+    return np.nan_to_num(before, nan=CAL_BEFORE_M), np.nan_to_num(after, nan=CAL_AFTER_M)
+
+
+def weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
+    order = np.argsort(values)
+    cw = np.cumsum(weights[order])
+    return float(values[order][np.searchsorted(cw, cw[-1] / 2)])
+
+
+def calibrate_stops(samples: dict[str, list]) -> dict[str, float]:
+    """stop_id -> metres past the official stop point where buses actually stand.
+
+    Buses typically stop 20-55 m past a stop's official coordinate (the coordinate marks
+    the pole; a 12-18 m bus pulls to the front of the bay, and its GPS antenna is somewhere
+    along its length). With a fixed "30 m past the official point = departed" rule, a bus
+    standing at the platform already counts as departed, so departures read early: at
+    78th Avenue N Station, half of route 503's departures read 1+ minutes early that way.
+    samples: stop_id -> [(offsets array, seconds array), ...] one entry per trip that stood there.
+    Stops with fewer than CAL_MIN_TRIPS such trips aren't calibrated (official point used).
+    """
+    out = {}
+    for stop_id, per_trip in samples.items():
+        if len(per_trip) < CAL_MIN_TRIPS:
+            continue
+        off = np.concatenate([o for o, _ in per_trip])
+        w = np.concatenate([x for _, x in per_trip])
+        out[stop_id] = float(np.clip(weighted_median(off, w), 0.0, CAL_AFTER_M))
+    return out
+
+
 def measure_lag(rows: pd.DataFrame, min_fixes: int = 200) -> tuple[float, int]:
     """Median of (feed time - GPS fix time) over the first appearance of each fix.
     Returns (lag seconds, number of fixes); DEFAULT_LAG_S if there are too few."""
@@ -292,7 +340,8 @@ def route_day_arrivals(
              "pings_outside_window": int((~in_window).sum()), "pings_other_run": 0, "trips_split": 0,
              "pings_dropped": 0, "stops_unplaced": 0}
     m = m[in_window]
-    rows, loo = [], []
+    rows, loo, dep_tracks = [], [], []
+    standing: dict[str, list] = defaultdict(list)  # stop_id -> per-trip standing samples
     stop_times: dict[str, dict[str, pd.DataFrame]] = {}
     for version, ids in m.groupby("version", observed=True)["trip_id"]:
         stop_times[str(version)] = _stop_times_many(db, str(version), sorted({str(t) for t in ids.dropna()}))
@@ -335,6 +384,17 @@ def route_day_arrivals(
         stats["stops_unplaced"] += int(np.isnan(sd).sum())
         loo.append(leave_one_out(track, sd))
 
+        # Where did this bus stand still near each stop? (for calibrating stop positions)
+        pts_d, pts_w = standing_points(dep_track)
+        if len(pts_d):
+            before, after = stop_windows(sd)
+            for k, stop_id in enumerate(st["stop_id"].astype(str)):
+                if np.isnan(sd[k]):
+                    continue
+                near = (pts_d >= sd[k] - before[k]) & (pts_d < sd[k] + after[k])
+                if near.any():
+                    standing[stop_id].append((pts_d[near] - sd[k], pts_w[near]))
+
         arr_s = st["arrival_s"].astype("Float64").fillna(st["departure_s"].astype("Float64")).astype(float)
         dep_s = st["departure_s"].astype("Float64").fillna(st["arrival_s"].astype("Float64")).astype(float)
         rows.append(pd.DataFrame({
@@ -345,8 +405,17 @@ def route_day_arrivals(
             "stop_dist_m": sd,
             "scheduled_ts": midnight + arr_s, "actual_ts": crossing_times(track, sd),
             "scheduled_dep_ts": midnight + dep_s,
-            "departure_ts": crossing_times(dep_track, sd + DEPART_PAST_M),
         }))
+        dep_tracks.append(dep_track)
+
+    # Second pass: departures, measured past where buses actually stand at each stop.
+    stand = calibrate_stops(standing)
+    stats["stops_calibrated"] = len(stand)
+    for frame, dep_track in zip(rows, dep_tracks, strict=True):
+        offset = frame["stop_id"].astype(str).map(stand).fillna(0.0).to_numpy(dtype=float)
+        frame["stop_offset_m"] = offset
+        frame["departure_ts"] = crossing_times(dep_track, frame["stop_dist_m"].to_numpy(dtype=float)
+                                               + offset + DEPART_PAST_M)
     out = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
     if len(out):
         out["delay_s"] = out["actual_ts"] - out["scheduled_ts"]

@@ -14,6 +14,7 @@ import argparse
 import os
 import sqlite3
 import sys
+from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -35,12 +36,13 @@ def main() -> None:
     data = Path(os.environ.get("DATA_DIR", "data"))
     p = argparse.ArgumentParser()
     p.add_argument("--days", type=int, default=WINDOW_DAYS)
+    p.add_argument("--until", type=date.fromisoformat, help="last service day to include (default: newest)")
     p.add_argument("--out", type=Path, default=data / "site" / "data")
     a = p.parse_args()
 
     results = sqlite3.connect(data / "results.db")
     sched = sqlite3.connect(data / "schedule.db")
-    w = load_window(results, data / "results" / "stop_events", a.days)
+    w = load_window(results, data / "results" / "stop_events", a.days, a.until)
     if not w.days:
         sys.exit("no complete processed days found in results.db")
     summary, cards = build_cards(w, sched)

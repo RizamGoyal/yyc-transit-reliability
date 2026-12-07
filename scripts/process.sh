@@ -4,6 +4,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# One processing job at a time (nightly run vs a manual re-process): the VM has 1 GB of RAM.
+exec 9>/tmp/yyc-process.lock
+flock 9
 .venv/bin/python scripts/run_day.py --catch-up 7
 
 # Tell healthchecks.io processing finished. If run_day failed, set -e stops the script

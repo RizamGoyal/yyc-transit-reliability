@@ -3,7 +3,7 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 import pytest
-from test_schedule import make_zip
+from test_schedule import GTFS, make_zip
 
 from pipeline.arrivals import route_day_arrivals
 from pipeline.match import TZ, match_trips
@@ -112,3 +112,60 @@ def test_long_dwell_at_a_stop_does_not_split_the_trip(tmp_path):
     arrivals, _, stats = route_day_arrivals(match_trips(fake_trip(t, frac), db), db)
     assert stats["trips_split"] == 0
     assert arrivals["actual_ts"].notna().sum() == 1
+
+
+def _three_stop_schedule(tmp_path, n_trips):
+    """Route 3: stops A (0 m), M (~556 m, timepoint), B (~1112 m); n_trips trips an hour apart.
+    Each trip: A 08:00, M arrive/depart 08:10, B 08:20 (+k hours)."""
+    trips = "route_id,service_id,trip_id,direction_id,shape_id\n" + "".join(
+        f"3-20761,WKDY,X{k},0,S1\n" for k in range(n_trips))
+    st = "trip_id,arrival_time,departure_time,stop_id,stop_sequence,timepoint\n"
+    for k in range(n_trips):
+        h = 8 + k
+        st += (f"X{k},{h:02d}:00:00,{h:02d}:00:00,0001,1,1\n"
+               f"X{k},{h:02d}:10:00,{h:02d}:10:00,0003,2,1\n"
+               f"X{k},{h:02d}:20:00,{h:02d}:20:00,0002,3,1\n")
+    stops = GTFS["stops.txt"] + "0003,1003,Stop M,51.005,-114.0\n"
+    gtfs = dict(GTFS, **{"trips.txt": trips, "stop_times.txt": st, "stops.txt": stops})
+    db = open_db(tmp_path / "schedule.db")
+    load_schedule(make_zip(tmp_path / "2026-11-19_abcd1234.zip", gtfs), db)
+    return db
+
+
+def _bus_standing_past_m(k, stand_m=50.0):
+    """Bus k: A->M+stand_m arriving 08:09 (+k h), stands still there until 08:10:00 exactly
+    (the scheduled departure), then drives to B. Pings every 10 s."""
+    m_frac = 0.5 + stand_m / 1112.0
+    base = int(datetime(2026, 11, 23, 8 + k, 0, tzinfo=TZ).timestamp())
+    t1 = np.arange(base, base + 540, 10)              # moving to the standing spot, arrive 08:09
+    t2 = np.arange(base + 540, base + 600, 10)        # standing (same coordinates every ping)
+    t3 = np.arange(base + 600, base + 1200 + 1, 10)   # leaves at 08:10:00, reaches B 08:20
+    frac = np.r_[m_frac * (t1 - base) / 540, np.full(len(t2), m_frac),
+                 m_frac + (1 - m_frac) * (t3 - t3[0]) / (t3[-1] - t3[0])]
+    df = fake_trip(np.r_[t1, t2, t3], frac)
+    df["trip_id"] = pd.array([f"X{k}"] * len(df), dtype="string")
+    df["vehicle_id"] = f"v{k}"
+    return df
+
+
+def test_departure_uses_where_buses_actually_stand(tmp_path):
+    db = _three_stop_schedule(tmp_path, n_trips=6)
+    pos = pd.concat([_bus_standing_past_m(k) for k in range(6)], ignore_index=True)
+    arrivals, _, stats = route_day_arrivals(match_trips(pos, db), db)
+    m = arrivals[arrivals["stop_id"].astype(str) == "0003"]
+    assert stats["stops_calibrated"] >= 1
+    assert m["stop_offset_m"].to_numpy() == pytest.approx(np.full(6, 50.0), abs=3)
+    # Left at exactly the scheduled time; "departed" = 30 m past the standing spot, which this
+    # slow fake bus (506 m in 600 s) covers in ~36 s. A real bus pulling out covers it in ~5-8 s.
+    speed = (1112 - 556 - 50) / 600
+    assert m["dep_delay_s"].to_numpy() == pytest.approx(np.full(6, 30 / speed), abs=3)
+
+
+def test_too_few_buses_keeps_official_stop_point(tmp_path):
+    db = _three_stop_schedule(tmp_path, n_trips=3)
+    pos = pd.concat([_bus_standing_past_m(k) for k in range(3)], ignore_index=True)
+    arrivals, _, _ = route_day_arrivals(match_trips(pos, db), db)
+    m = arrivals[arrivals["stop_id"].astype(str) == "0003"]
+    assert (m["stop_offset_m"] == 0).all()
+    # Uncalibrated, the old artifact shows: "departed" as soon as it pulled in, ~1 min early.
+    assert (m["dep_delay_s"] < -40).all()

@@ -18,7 +18,7 @@ from pipeline.day import DayResult
 
 EVENT_COLUMNS = [
     "service_date", "route_short_name", "trip_id", "direction_id", "own_timestamp", "stop_sequence",
-    "stop_id", "timepoint", "scheduled_ts", "actual_ts", "scheduled_dep_ts", "departure_ts",
+    "stop_id", "timepoint", "scheduled_ts", "actual_ts", "scheduled_dep_ts", "departure_ts", "stop_offset_m",
 ]
 TIME_COLUMNS = ["scheduled_ts", "actual_ts", "scheduled_dep_ts", "departure_ts"]
 
@@ -54,7 +54,8 @@ def write_events(result: DayResult, out_dir: Path) -> Path | None:
     if result.events.empty:
         return None
     out_dir.mkdir(parents=True, exist_ok=True)
-    ev = result.events[EVENT_COLUMNS].copy()
+    ev = result.events.reindex(columns=EVENT_COLUMNS).copy()
+    ev["stop_offset_m"] = ev["stop_offset_m"].round(1)
     for c in TIME_COLUMNS:
         ev[c] = ev[c].round().astype("Int64")  # whole seconds: smaller files, no false precision
     path = out_dir / f"{result.info['service_date']}.csv.gz"
