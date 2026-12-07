@@ -118,12 +118,18 @@ This is the hardest part.
 
 ---
 
-## 6. Metrics
+## 6. Metrics and report cards
 
-- **On-time:** between 1 minute early and 5 minutes late at departure, the industry-standard definition, so results compare with other studies.
-- **Per route, stop, and hour:** on-time %, median delay, 90th-percentile delay.
-- **Ghost trips:** scheduled trips with no GPS observations **while the feed was healthy**. If the whole feed was down, missing trips are counted as a data gap, not as ghosts.
-- **Sample size is always shown.** A route with 12 observations doesn't get the same confidence as one with 2,000.
+- **On-time:** a **departure from a timepoint** between 1 minute early and 5 minutes late, excluding each trip's last stop. That's the common industry measure, so results compare with other studies.
+- **Report cards** (`pipeline/reports.py`, `scripts/build_reports.py`), per route over the last 28 **complete** days (days with missing GPS hours are skipped and listed):
+  - overall on-time, early and late shares, median and 90th-percentile delay,
+  - weekdays by time of day (morning peak, midday, afternoon peak, evening, night) and weekends,
+  - each direction, labelled with its most common headsign,
+  - the 5 worst timepoints (minimum 30 departures each),
+  - one line per day, and trips seen in GPS vs scheduled.
+- **Uncertainty is always shown:** every on-time % has a 95% confidence range (Wilson interval). Routes with fewer than 200 measured timepoint departures in the window are reported but **never ranked** best or worst, because with little data a bad month can be bad luck.
+- **Trips seen vs scheduled, not "cancelled":** a trip missing from GPS could be cancelled or a bus with its GPS off. A ghost-trip measure needs proof the feed was healthy for that route at that time; until that exists, the report says "not seen in GPS".
+- **Results are JSON** (`data/site/data/summary.json`, `routes/<route>.json`), so the numbers can be checked before a website is designed around them.
 
 ---
 

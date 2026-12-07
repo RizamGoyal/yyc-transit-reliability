@@ -121,3 +121,14 @@ def test_missing_required_file_fails_and_loads_nothing(tmp_path):
     with pytest.raises(ValueError, match=r"trips\.txt"):
         load_schedule(make_zip(tmp_path / "bad.zip", bad), db)
     assert db.execute("SELECT COUNT(*) FROM schedule_versions").fetchone()[0] == 0
+
+
+def test_version_for_skips_newer_schedule_that_starts_later(tmp_path, loaded):
+    """A schedule downloaded Dec 2 but valid only from Jan 5 must not be used for Dec 3."""
+    db, v_now = loaded
+    future = dict(GTFS)
+    future["calendar.txt"] = GTFS["calendar.txt"].replace("20261101,20261231", "20270105,20270331")
+    future["calendar_dates.txt"] = "service_id,date,exception_type\n"
+    v_future, _ = load_schedule(make_zip(tmp_path / "2026-12-02_eeee0000.zip", future), db)
+    assert version_for(db, date(2026, 12, 3)) == v_now
+    assert version_for(db, date(2027, 1, 6)) == v_future

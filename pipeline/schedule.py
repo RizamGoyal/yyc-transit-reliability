@@ -186,12 +186,23 @@ def load_schedule(zip_path: Path, db: sqlite3.Connection) -> tuple[str, bool]:
 
 
 def version_for(db: sqlite3.Connection, service_date: date) -> str | None:
-    """Schedule version in effect on a date: the newest one first seen on or before it.
-    If the date is before every version we have, use the oldest (best available)."""
+    """Schedule version in effect on a date.
+
+    The newest version first downloaded on or before the date THAT HAS SERVICE ON IT.
+    Agencies publish schedules ahead of time (Calgary's Dec 2 2026 zip covers Nov 30 to
+    Mar 14); a zip that only starts next month must not be used for today just because
+    it's newer. Falls back to the newest version seen by then, and for dates before any
+    download to the oldest version (best available).
+    """
     d = service_date.isoformat()
-    row = db.execute(
-        "SELECT version FROM schedule_versions WHERE first_seen <= ? ORDER BY first_seen DESC LIMIT 1", (d,)
-    ).fetchone() or db.execute("SELECT version FROM schedule_versions ORDER BY first_seen LIMIT 1").fetchone()
+    seen = [r[0] for r in db.execute(
+        "SELECT version FROM schedule_versions WHERE first_seen <= ? ORDER BY first_seen DESC", (d,))]
+    for v in seen:
+        if active_services(db, v, service_date):
+            return v
+    if seen:
+        return seen[0]
+    row = db.execute("SELECT version FROM schedule_versions ORDER BY first_seen LIMIT 1").fetchone()
     return row[0] if row else None
 
 
